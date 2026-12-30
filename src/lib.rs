@@ -42,6 +42,8 @@ pub enum Error<E> {
     Timeout,
     /// A communication error has occured
     CommError(E),
+    /// The CRC16 received with the data did not match the computed CRC
+    Crc,
 }
 
 /// Device handler for ADS122x04
@@ -72,7 +74,11 @@ where
     /// Create a new ADS122C04 device by supplying an I2C address and I2C handler
     pub fn new_i2c(address: u8, i2c: I2C) -> Self {
         ADS122x04 {
-            bus: I2cInterface { i2c, address },
+            bus: I2cInterface {
+                i2c,
+                address,
+                crc: Crc::Disabled,
+            },
             offset: 0,
             v_ref: VRef::Internal,
             gain: Gain::Gain1,
@@ -99,7 +105,10 @@ where
     /// Create a new ADS122C04 device by supplying a serial handler (UART)
     pub fn new_serial(serial: UART) -> Self {
         ADS122x04 {
-            bus: SerialInterface { serial },
+            bus: SerialInterface {
+                serial,
+                crc: Crc::Disabled,
+            },
             offset: 0,
             v_ref: VRef::Internal,
             gain: Gain::Gain1,
@@ -310,7 +319,10 @@ where
     /// Set the CRC mode
     pub fn set_crc(&mut self, crc: Crc) -> Result<(), Error<E>> {
         self.crc = crc;
-        self.update_reg(0x02)
+        self.update_reg(0x02)?;
+        // only expect CRC bytes once the device has accepted the new mode
+        self.bus.set_crc_mode(crc);
+        Ok(())
     }
 
     /// Read the CRC mode
