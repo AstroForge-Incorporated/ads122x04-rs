@@ -12,7 +12,7 @@ use core::result::Result::Err;
 use embedded_hal::i2c;
 use embedded_hal_nb::serial;
 
-use crate::interface::{I2cInterface, ReadData, SerialInterface, WriteData};
+use crate::interface::{FrameFormat, I2cInterface, ReadData, SerialInterface, WriteData};
 use crate::registers::*;
 
 pub mod interface;
@@ -42,7 +42,7 @@ pub enum Error<E> {
     Timeout,
     /// A communication error has occured
     CommError(E),
-    /// The CRC16 received with the data did not match the computed CRC
+    /// The CRC16 received with a register or conversion read did not match the computed CRC
     Crc,
 }
 
@@ -63,7 +63,6 @@ pub struct ADS122x04<BUS> {
     conversion_mode: ConversionMode,
     temperature_sensor_mode: bool,
     data_counter_enable: bool,
-    crc: Crc,
     burn_out_current_sources: bool,
 }
 
@@ -72,12 +71,12 @@ where
     I2C: i2c::I2c<Error = E>,
 {
     /// Create a new ADS122C04 device by supplying an I2C address and I2C handler
-    pub fn new_i2c(address: u8, i2c: I2C) -> Self {
+    pub fn new_i2c(address: u8, i2c: I2C, resolution: Resolution) -> Self {
         ADS122x04 {
             bus: I2cInterface {
                 i2c,
                 address,
-                crc: Crc::Disabled,
+                format: FrameFormat::new(resolution),
             },
             offset: 0,
             v_ref: VRef::Internal,
@@ -92,7 +91,6 @@ where
             conversion_mode: ConversionMode::SingleShot,
             temperature_sensor_mode: false,
             data_counter_enable: false,
-            crc: Crc::Disabled,
             burn_out_current_sources: false,
         }
     }
@@ -103,11 +101,11 @@ where
     UART: serial::Write<u8, Error = E> + serial::Read<u8, Error = E>,
 {
     /// Create a new ADS122C04 device by supplying a serial handler (UART)
-    pub fn new_serial(serial: UART) -> Self {
+    pub fn new_serial(serial: UART, resolution: Resolution) -> Self {
         ADS122x04 {
             bus: SerialInterface {
                 serial,
-                crc: Crc::Disabled,
+                format: FrameFormat::new(resolution),
             },
             offset: 0,
             v_ref: VRef::Internal,
@@ -122,7 +120,6 @@ where
             conversion_mode: ConversionMode::SingleShot,
             temperature_sensor_mode: false,
             data_counter_enable: false,
-            crc: Crc::Disabled,
             burn_out_current_sources: false,
         }
     }
@@ -151,7 +148,7 @@ where
             0x02 => {
                 let val = (self.current_source as u8)
                     | ((self.burn_out_current_sources as u8) << 3)
-                    | ((self.crc as u8) << 4)
+                    | ((self.bus.format().crc as u8) << 4)
                     | ((self.data_counter_enable as u8) << 6);
                 self.bus.write_register(0x02, val)
             }
@@ -316,13 +313,17 @@ where
         self.read_reg(0x02).map(|val| ((val >> 3) & 0b1) == 1)
     }
 
-    /// Set the CRC mode
+    /// Set the data integrity mode. `Crc::Inverted` is unsupported and returns
+    /// `Error::InvalidValue` without touching the device.
     pub fn set_crc(&mut self, crc: Crc) -> Result<(), Error<E>> {
-        self.crc = crc;
-        self.update_reg(0x02)?;
-        // only expect CRC bytes once the device has accepted the new mode
-        self.bus.set_crc_mode(crc);
-        Ok(())
+        if let Crc::Inverted = crc {
+            return Err(Error::InvalidValue);
+        }
+        let previous = self.bus.format().crc;
+        self.bus.format().crc = crc;
+        // keep the previous framing if the write fails, so reads match what the device was last told
+        self.update_reg(0x02)
+            .inspect_err(|_| self.bus.format().crc = previous)
     }
 
     /// Read the CRC mode
@@ -386,7 +387,7 @@ where
             .map(|val| self.raw_to_signed(val) - self.offset)
     }
 
-    /// Get the raw adc value with no modification
+    /// Get the raw adc value with no modification. 16-bit results are left-aligned to 24 bits.
     pub fn get_raw_adc(&mut self) -> Result<u32, Error<E>> {
         self.bus.read_data()
     }
@@ -406,9 +407,11 @@ where
         (v_ref as f64 / ((1 << 23) as f64) * (raw as f64)) as f32
     }
 
-    /// Reset the device
+    /// Reset the device, which also disables its CRC
     pub fn reset(&mut self) -> Result<(), Error<E>> {
-        self.bus.write_data(Commands::Reset as u8)
+        self.bus.write_data(Commands::Reset as u8)?;
+        self.bus.format().crc = Crc::Disabled;
+        Ok(())
     }
 
     /// Start a measurement

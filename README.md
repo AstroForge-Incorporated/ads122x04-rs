@@ -13,8 +13,10 @@ To use this driver, consult the I2C example below:
 use ads122x04::{interface::*, registers::*, ADS122x04, Error as ADS122x04Error};
 
 {
-    let mut adc = ADS122x04::new_i2c(address, i2c);
+    // use Resolution::Bits16 for the ADS112C04
+    let mut adc = ADS122x04::new_i2c(address, i2c, Resolution::Bits24);
     adc.reset();
+    adc.set_crc(Crc::Crc16);
     adc.calibrate_offset();
     adc.set_input_mux(Mux::Ain1Ain0);
     adc.set_conversion_mode(ConversionMode::Continuous);
@@ -28,7 +30,8 @@ use ads122x04::{interface::*, registers::*, ADS122x04, Error as ADS122x04Error};
 
 TODO:
 - [ ] test UART
-- [ ] implement CRC
+- [x] implement CRC-16
+- [ ] implement inverted data integrity mode
 
 ### Products That Use This Library
 

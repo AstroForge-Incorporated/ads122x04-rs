@@ -7,19 +7,57 @@ use nb::block;
 use crate::registers::*;
 use crate::{private, Error};
 
-/// I2C interface
-#[derive(Debug)]
-pub struct I2cInterface<I2C> {
-    pub(crate) i2c: I2C,
-    pub(crate) address: u8,
+const CRC_BYTES: usize = 2;
+const REGISTER_BYTES: usize = 1;
+const MAX_FRAME_BYTES: usize = Resolution::Bits24.data_bytes() + CRC_BYTES;
+
+/// Worst-case frame: data bytes first, then the CRC when enabled
+type FrameBuffer = [u8; MAX_FRAME_BYTES];
+
+/// Byte layout of frames read from the device, which must track the device's resolution and
+/// data integrity settings or reads are misframed.
+#[derive(Debug, Copy, Clone)]
+pub struct FrameFormat {
+    pub(crate) resolution: Resolution,
     pub(crate) crc: Crc,
 }
 
-/// UART interface
-#[derive(Debug)]
-pub struct SerialInterface<UART> {
-    pub(crate) serial: UART,
-    pub(crate) crc: Crc,
+impl FrameFormat {
+    pub(crate) fn new(resolution: Resolution) -> Self {
+        FrameFormat {
+            resolution,
+            crc: Crc::Disabled,
+        }
+    }
+
+    fn crc_bytes(self) -> usize {
+        match self.crc {
+            Crc::Crc16 => CRC_BYTES,
+            _ => 0,
+        }
+    }
+
+    /// Verify a conversion frame and return its data left-aligned to 24 bits, so 16-bit
+    /// results share the 24-bit full-scale and sign conventions.
+    fn parse_data<E>(self, buffer: &FrameBuffer) -> Result<u32, Error<E>> {
+        let data = self.verify(buffer, self.resolution.data_bytes())?;
+        Ok(match self.resolution {
+            Resolution::Bits16 => (data[0] as u32) << 16 | (data[1] as u32) << 8,
+            Resolution::Bits24 => (data[0] as u32) << 16 | (data[1] as u32) << 8 | data[2] as u32,
+        })
+    }
+
+    /// Check the CRC that follows the first `data_bytes`, if enabled, and return the data bytes
+    fn verify<E>(self, buffer: &FrameBuffer, data_bytes: usize) -> Result<&[u8], Error<E>> {
+        let data = &buffer[..data_bytes];
+        if let Crc::Crc16 = self.crc {
+            let crc = u16::from_be_bytes([buffer[data_bytes], buffer[data_bytes + 1]]);
+            if crc16_ccitt(data) != crc {
+                return Err(Error::Crc);
+            }
+        }
+        Ok(data)
+    }
 }
 
 /// Compute the CRC-16/CCITT-FALSE checksum used by the ADS1x2x04 data integrity mode
@@ -39,14 +77,19 @@ pub fn crc16_ccitt(data: &[u8]) -> u16 {
     crc
 }
 
-/// Verify that the last two bytes of `frame` are the big-endian CRC16 of the preceding bytes
-fn check_crc16<E>(frame: &[u8]) -> Result<(), Error<E>> {
-    let (payload, crc) = frame.split_at(frame.len() - 2);
-    if crc16_ccitt(payload) == u16::from_be_bytes([crc[0], crc[1]]) {
-        Ok(())
-    } else {
-        Err(Error::Crc)
-    }
+/// I2C interface
+#[derive(Debug)]
+pub struct I2cInterface<I2C> {
+    pub(crate) i2c: I2C,
+    pub(crate) address: u8,
+    pub(crate) format: FrameFormat,
+}
+
+/// UART interface
+#[derive(Debug)]
+pub struct SerialInterface<UART> {
+    pub(crate) serial: UART,
+    pub(crate) format: FrameFormat,
 }
 
 /// Write data
@@ -105,10 +148,10 @@ pub trait ReadData: private::Sealed {
     type Error;
     /// Read an u8 register
     fn read_register(&mut self, register: u8) -> Result<u8, Self::Error>;
-    /// Read some data. The first element corresponds to the starting address.
+    /// Read the latest conversion, left-aligned to 24 bits
     fn read_data(&mut self) -> Result<u32, Self::Error>;
-    /// Set the data integrity mode the interface expects when reading
-    fn set_crc_mode(&mut self, crc: Crc);
+    /// Frame layout the interface expects when reading
+    fn format(&mut self) -> &mut FrameFormat;
 }
 
 impl<I2C, E> ReadData for I2cInterface<I2C>
@@ -116,42 +159,49 @@ where
     I2C: i2c::I2c<Error = E>,
 {
     type Error = Error<E>;
-    fn set_crc_mode(&mut self, crc: Crc) {
-        self.crc = crc;
+    fn format(&mut self) -> &mut FrameFormat {
+        &mut self.format
     }
 
     fn read_register(&mut self, register: u8) -> Result<u8, Self::Error> {
         let register = Commands::RReg as u8 | (register << 2); // read command
-        let mut buffer = [0u8; 3];
-        let len = match self.crc {
-            Crc::Crc16 => 3,
-            _ => 1,
-        };
+        let mut buffer: FrameBuffer = [0; MAX_FRAME_BYTES];
+        let frame_len = REGISTER_BYTES + self.format.crc_bytes();
         self.i2c
-            .write_read(self.address, &[register], &mut buffer[..len])
+            .write_read(self.address, &[register], &mut buffer[..frame_len])
             .map_err(Error::CommError)?;
-        if let Crc::Crc16 = self.crc {
-            check_crc16(&buffer)?;
-        }
-        Ok(buffer[0])
+        self.format
+            .verify(&buffer, REGISTER_BYTES)
+            .map(|data| data[0])
     }
 
     fn read_data(&mut self) -> Result<u32, Self::Error> {
-        let mut buffer = [0u8; 5];
-        let len = match self.crc {
-            Crc::Crc16 => 5,
-            _ => 3,
-        };
+        let mut buffer: FrameBuffer = [0; MAX_FRAME_BYTES];
+        let frame_len = self.format.resolution.data_bytes() + self.format.crc_bytes();
         self.i2c
-            .write_read(self.address, &[Commands::RData as u8], &mut buffer[..len])
+            .write_read(
+                self.address,
+                &[Commands::RData as u8],
+                &mut buffer[..frame_len],
+            )
             .map_err(Error::CommError)?;
-        if let Crc::Crc16 = self.crc {
-            check_crc16(&buffer)?;
+        self.format.parse_data(&buffer)
+    }
+}
+
+impl<UART, E> SerialInterface<UART>
+where
+    UART: serial::Write<u8, Error = E> + serial::Read<u8, Error = E>,
+{
+    fn command_and_read(&mut self, command: u8, frame: &mut [u8]) -> Result<(), Error<E>> {
+        for byte in [0x55, command] {
+            block!(self.serial.write(byte)).map_err(Error::CommError)?;
         }
-        let msb = buffer[0];
-        let csb = buffer[1];
-        let lsb = buffer[2];
-        Ok((msb as u32) << 16 | (csb as u32) << 8 | (lsb as u32))
+        block!(self.serial.flush()).map_err(Error::CommError)?;
+        for byte in frame.iter_mut() {
+            *byte = block!(self.serial.read()).map_err(Error::CommError)?;
+        }
+        Ok(())
     }
 }
 
@@ -160,50 +210,25 @@ where
     UART: serial::Write<u8, Error = E> + serial::Read<u8, Error = E>,
 {
     type Error = Error<E>;
-    fn set_crc_mode(&mut self, crc: Crc) {
-        self.crc = crc;
+    fn format(&mut self) -> &mut FrameFormat {
+        &mut self.format
     }
 
     fn read_register(&mut self, register: u8) -> Result<u8, Self::Error> {
         let register = Commands::RReg as u8 | (register << 2); // read command
-        for byte in [0x55, register] {
-            block!(self.serial.write(byte)).map_err(Error::CommError)?;
-        }
-        block!(self.serial.flush()).map_err(Error::CommError)?;
-        let mut buffer = [0u8; 3];
-        let len = match self.crc {
-            Crc::Crc16 => 3,
-            _ => 1,
-        };
-        for byte in buffer[..len].iter_mut() {
-            *byte = block!(self.serial.read()).map_err(Error::CommError)?;
-        }
-        if let Crc::Crc16 = self.crc {
-            check_crc16(&buffer)?;
-        }
-        Ok(buffer[0])
+        let mut buffer: FrameBuffer = [0; MAX_FRAME_BYTES];
+        let frame_len = REGISTER_BYTES + self.format.crc_bytes();
+        self.command_and_read(register, &mut buffer[..frame_len])?;
+        self.format
+            .verify(&buffer, REGISTER_BYTES)
+            .map(|data| data[0])
     }
 
     fn read_data(&mut self) -> Result<u32, Self::Error> {
-        for byte in [0x55, Commands::RData as u8] {
-            block!(self.serial.write(byte)).map_err(Error::CommError)?;
-        }
-        block!(self.serial.flush()).map_err(Error::CommError)?;
-        let mut buffer = [0u8; 5];
-        let len = match self.crc {
-            Crc::Crc16 => 5,
-            _ => 3,
-        };
-        for byte in buffer[..len].iter_mut() {
-            *byte = block!(self.serial.read()).map_err(Error::CommError)?;
-        }
-        if let Crc::Crc16 = self.crc {
-            check_crc16(&buffer)?;
-        }
-        let msb = buffer[0];
-        let csb = buffer[1];
-        let lsb = buffer[2];
-        Ok((msb as u32) << 16 | (csb as u32) << 8 | (lsb as u32))
+        let mut buffer: FrameBuffer = [0; MAX_FRAME_BYTES];
+        let frame_len = self.format.resolution.data_bytes() + self.format.crc_bytes();
+        self.command_and_read(Commands::RData as u8, &mut buffer[..frame_len])?;
+        self.format.parse_data(&buffer)
     }
 }
 
@@ -218,12 +243,16 @@ mod tests {
     }
 
     #[test]
-    fn check_crc16_accepts_valid_and_rejects_corrupt_frames() {
+    fn crc16_accepts_valid_and_rejects_corrupt_frames() {
+        let format = FrameFormat {
+            resolution: Resolution::Bits24,
+            crc: Crc::Crc16,
+        };
         let data = [0x12, 0x34, 0x56];
         let crc = crc16_ccitt(&data).to_be_bytes();
-        let mut frame = [data[0], data[1], data[2], crc[0], crc[1]];
-        assert_eq!(check_crc16::<()>(&frame), Ok(()));
-        frame[1] ^= 0x01;
-        assert_eq!(check_crc16::<()>(&frame), Err(Error::Crc));
+        let mut buffer: FrameBuffer = [data[0], data[1], data[2], crc[0], crc[1]];
+        assert_eq!(format.verify::<()>(&buffer, data.len()), Ok(&data[..]));
+        buffer[1] ^= 0x01;
+        assert_eq!(format.verify::<()>(&buffer, data.len()), Err(Error::Crc));
     }
 }
