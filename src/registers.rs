@@ -253,3 +253,22 @@ impl VRef {
         }
     }
 }
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+/// Conversion result width, which sets how many data bytes the device sends per conversion
+pub enum Resolution {
+    /// 16-bit devices (ADS112C04, ADS112U04)
+    Bits16,
+    /// 24-bit devices (ADS122C04, ADS122U04)
+    Bits24,
+}
+
+impl Resolution {
+    /// Number of conversion data bytes sent by the device
+    pub const fn data_bytes(&self) -> usize {
+        match self {
+            Resolution::Bits16 => 2,
+            Resolution::Bits24 => 3,
+        }
+    }
+}
